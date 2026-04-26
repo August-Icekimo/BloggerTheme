@@ -2,3 +2,8 @@ google-api-python-client
 python-frontmatter
 google-auth-oauthlib
 html2text
+python-dotenv
+markdown
+beautifulsoup4
+lxml
+PyYAML
