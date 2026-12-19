@@ -146,7 +146,8 @@ def parse_markdown(filepath):
     content = replace_sms_tokens(content)
 
     # Convert to HTML
-    html_out = markdown.markdown(content, extensions=['fenced_code', 'tables'])
+    # nl2br: 一行一個意思、不加標點的文體 每個換行都強制轉成 <br>
+    html_out = markdown.markdown(content, extensions=['fenced_code', 'tables', 'nl2br'])
 
     # POST-PROCESS: Images to Lazy Loading
     img_pattern = re.compile(r'<img\s+alt="([^"]*)"\s+src="([^"]+)"\s*/?>')
