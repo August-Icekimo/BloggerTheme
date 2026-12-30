@@ -32,7 +32,7 @@
 | 🎬 YouTube 嵌入 | `{{youtube: VIDEO_ID}}` Token 轉換為懶加載預覽圖 |
 | 💬 SMS 對話泡泡 | `{{sms-left/right/thread/fold}}` Token 轉換為聊天氣泡 HTML |
 | 📊 Mermaid 圖表 | ` ```mermaid ``` ` 程式碼區塊轉換為 `<div class="mermaid">` |
-| 🖼 圖片 Lazy Loading | 所有 `<img>` 自動加上 `data-src` 與透明佔位符 |
+| 🖼 圖片 Lazy Loading | 一般遠端 Markdown 圖片自動加上 `data-src` 與透明佔位符 |
 | 🔒 OAuth 2.0 | 與 `healthBot` 共用 `token.pickle`，只需授權一次 |
 
 ---
@@ -42,6 +42,8 @@
 ```
 publishBot/
 ├── blogger_toolchain.py  # 主程式（CLI 入口）
+├── blogger_images.py      # 本機圖片內嵌與網址回填
+├── test_blogger_images.py # 離線測試
 └── convert_gif.sh        # 附屬工具：GIF → WebM 格式轉換
 ```
 
@@ -165,7 +167,7 @@ post_id:                 # 留空 = 新增；填入 ID = 更新現有文章
 | `post_id` | 數字 | ❌ | 填入時更新文章，留空時建立新文章 |
 
 > **重要：** 新增文章成功後，終端機會顯示 `NEW POST ID: XXXXXXXXX`。  
-> 請將此 ID 填回 Frontmatter 的 `post_id:` 欄位，之後執行才會更新而非重複新增。
+> 使用 `--embed-images` 新增草稿會自動回填 ID。一般新增模式請將 ID 填回 Frontmatter 的 `post_id:` 欄位，之後執行才會更新而非重複新增。
 
 ---
 
@@ -238,6 +240,30 @@ graph TD
 ## 使用方式
 
 > **重要：** 以下指令均從 **repo 根目錄**（`BloggerTheme/`）執行。
+
+### 本機配圖 → 草稿 → 預覽 → 回填
+
+使用標準 Markdown 行內圖片，例如 `![查理大橋的夕陽](photos/bridge.jpg)`。每張圖的替代文字要非空白且在文內唯一，編輯器裡請保留原文。路徑相對於文章，限同目錄或子目錄的 JPEG、PNG、GIF。圖片會以原檔大小編碼，建議先縮小大型圖片。程式不會刪除原檔。
+
+1. 設定 `published: false`，新稿留空 `post_id:`。以下以 `posts/example.md` 為例。
+
+   ```bash
+   ./venv/bin/python publishBot/blogger_toolchain.py posts/example.md --embed-images
+   ```
+
+   本機圖片會以 Base64 寫入 HTML 的 `src`。新稿會自動記錄 `post_id`，已有 ID 則只允許更新後台狀態為 DRAFT 的稿件。若 API 成功但本機回寫失敗，請先依終端機印出的 ID 補上 `post_id`，避免重複建稿。
+
+2. 開啟程式印出的 Blogger 編輯器連結，按「預覽」，等待圖片載入，回到編輯器確認已儲存。曾觀察到這時圖片轉為 Google 網址，轉換時機仍可能不同。無須先公開文章。
+
+3. 以唯讀方式查詢該 ID，回填本機 Markdown。
+
+   ```bash
+   ./venv/bin/python publishBot/blogger_toolchain.py posts/example.md --sync-images
+   ```
+
+   草稿和已發布文章均可同步。工具核對標題，再依替代文字配對，僅接受 `https://blogger.googleusercontent.com/` 圖片。若仍有 Base64、缺圖或配對不明，整篇保持原樣。確認後台已儲存並重試同步即可，無須再送出草稿。網址已回填時重跑會略過。
+
+離線測試可在專案根目錄執行 `./venv/bin/python -B -m unittest publishBot.test_blogger_images`。
 
 ### 新增或更新文章
 
@@ -336,6 +362,6 @@ New size: 312 KB (15.23% of original)
 
 - 工具**只寫入**文章標題、內容、標籤，**不修改**發布時間、作者等 Blogger 元資料。
 - **草稿文章**更新時仍維持草稿狀態（`published: true` 只在首次建立時有效）。
-- Frontmatter 中 `post_id` 一旦填入，每次執行皆為 **更新** 操作，請確認 ID 正確。
+- 一般模式填入 `post_id` 後會更新該文章，包含已公開文章。只需要取回圖片時，請使用 `--sync-images`。
 - `.env` 與 `token.pickle` 已列入 `.gitignore`，請勿手動將其加入版本控制。
 - 若 Google Cloud Console 的 OAuth 同意畫面為「測試」狀態，僅限白名單內的 Google 帳號授權。
