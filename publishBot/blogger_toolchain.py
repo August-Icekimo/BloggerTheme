@@ -9,6 +9,12 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 import html
+from pathlib import Path
+
+if __package__:
+    from . import blogger_images as images
+else:
+    import blogger_images as images
 
 # Define paths relative to the project root
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -120,9 +126,12 @@ def replace_sms_tokens(content):
     return content
 
 def parse_markdown(filepath):
-    with open(filepath, 'r', encoding='utf-8') as f:
-        content = f.read()
+    path = Path(filepath)
+    return render_markdown(path.read_text(encoding='utf-8'))
 
+
+def render_markdown(content, embed_folder=None):
+    content = content.replace('\r\n', '\n')
     # Extract YAML frontmatter
     frontmatter = {}
     if content.startswith('---'):
@@ -149,15 +158,34 @@ def parse_markdown(filepath):
     # nl2br: 一行一個意思、不加標點的文體 每個換行都強制轉成 <br>
     html_out = markdown.markdown(content, extensions=['fenced_code', 'tables', 'nl2br'])
 
-    # POST-PROCESS: Images to Lazy Loading
-    img_pattern = re.compile(r'<img\s+alt="([^"]*)"\s+src="([^"]+)"\s*/?>')
-    html_out = img_pattern.sub(rf'<img alt="\1" class="lazy" data-src="\2" src="{TRANSPARENT_BASE64}" />', html_out)
+    # Blogger's editor must see the actual data URI in src for local images.
+    if embed_folder:
+        images.local_images(html_out)
 
+    def image_tag(match):
+        alt, src, title = match.groups()
+        title = title or ''
+        url = html.unescape(src)
+        if images.local(url):
+            if not embed_folder:
+                return match[0]
+            data = images.data_uri(embed_folder, url)
+            return f'<img alt="{alt}" src="{data}"{title} style="max-width:100%;height:auto" />'
+        if url.startswith('data:'):
+            return match[0]
+        return f'<img alt="{alt}" class="lazy" data-src="{src}" src="{TRANSPARENT_BASE64}"{title} />'
+
+    html_out = re.sub(r'<img\s+alt="([^"]*)"\s+src="([^"]+)"( title="[^"]*")?\s*/?>',
+                      image_tag, html_out)
     return frontmatter, html_out
 
-def push_to_blogger(frontmatter, html):
-    service = build('blogger', 'v3', credentials=get_credentials())
-    
+
+def posts_api():
+    return build('blogger', 'v3', credentials=get_credentials()).posts()
+
+
+def push_to_blogger(frontmatter, html, *, draft_only=False):
+    posts = posts_api()
     post_body = {
         "title": frontmatter.get('title', 'Untitled Request'),
         "content": html,
@@ -168,11 +196,16 @@ def push_to_blogger(frontmatter, html):
     is_draft = not frontmatter.get('published', False)
 
     if post_id:
+        if draft_only:
+            status = posts.get(blogId=BLOG_ID, postId=str(post_id), view='ADMIN',
+                               fields='status').execute()['status']
+            if status != 'DRAFT':
+                raise ValueError('內嵌圖片只適用於草稿，已停止更新。')
         print(f"Updating existing post {post_id}...")
-        request = service.posts().update(blogId=BLOG_ID, postId=str(post_id), body=post_body)
+        request = posts.update(blogId=BLOG_ID, postId=str(post_id), body=post_body)
     else:
         print("Creating a new post...")
-        request = service.posts().insert(blogId=BLOG_ID, body=post_body, isDraft=is_draft)
+        request = posts.insert(blogId=BLOG_ID, body=post_body, isDraft=is_draft)
 
     response = request.execute()
     
@@ -181,22 +214,56 @@ def push_to_blogger(frontmatter, html):
     print(f"Post URL: {response.get('url', 'Draft -> No URL yet')}")
     if not post_id:
         print(f"NEW POST ID: {response.get('id')}")
-        print("=> Remember to add 'post_id: %s' to your Markdown frontmatter!" % response.get('id'))
+    return str(response['id'])
+
+
+def run(path, *, sync_images=False, embed_images=False):
+    path = path.resolve()
+    source = path.read_bytes().decode()
+    fm, content = render_markdown(source)
+    post_id = fm.get('post_id')
+    if sync_images:
+        if not post_id:
+            raise ValueError('同步需要 post_id。')
+        if not images.local_images(content):
+            print('沒有待同步的本機圖片。')
+            return
+        remote = posts_api().get(blogId=BLOG_ID, postId=str(post_id), view='ADMIN',
+                                 fields='title,status,content').execute()
+        if remote['title'] != fm.get('title'):
+            raise ValueError('標題不一致，請檢查 post_id。')
+        updated, count = images.reconcile(source, content, remote['content'],
+                                          lambda text: render_markdown(text)[1])
+        images.save(path, source, updated)
+        print(f"已回填 {count} 張圖片，線上文章保持 {remote['status']}。")
+        return
+
+    if embed_images:
+        if not fm.get('title') or fm.get('published', False) is not False:
+            raise ValueError('請確認標題並設定 published: false。')
+        if not post_id:
+            images.record_id(source, '0')  # Check the header before creating a draft.
+        fm, content = render_markdown(source, path.parent)
+    if images.local_images(content):
+        raise ValueError('發現本機圖片。請用 --embed-images 建立草稿，或 --sync-images 同步網址。')
+    result = push_to_blogger(fm, content, draft_only=embed_images)
+    if embed_images:
+        if not post_id:
+            images.save(path, source, images.record_id(source, result))
+        print(f'https://www.blogger.com/blog/post/edit/{BLOG_ID}/{result}')
+        print('請在 Blogger 預覽並儲存後，使用 --sync-images 回填圖片網址。')
+    elif not post_id:
+        print(f'請回填 post_id: "{result}"')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="Blogger Tech Blog Toolchain")
-    parser.add_argument('markdown_file', help="Path to the markdown file")
+    parser.add_argument('markdown_file', type=Path, help="Path to the markdown file")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--embed-images', action='store_true', help='將本機圖片嵌入 Blogger 草稿')
+    mode.add_argument('--sync-images', action='store_true', help='唯讀查詢 Blogger，回填本機圖片網址')
     args = parser.parse_args()
-
-    if not os.path.exists(args.markdown_file):
-        print(f"File not found: {args.markdown_file}")
-        exit(1)
-
-    print("Parsing Markdown...")
-    fm, html_content = parse_markdown(args.markdown_file)
-    
-    print("Pushing to Blogger...")
     try:
-        push_to_blogger(fm, html_content)
+        run(args.markdown_file, sync_images=args.sync_images, embed_images=args.embed_images)
     except Exception as e:
-        print(f"Error communicating with Blogger API: {e}")
+        parser.exit(1, f'Error: {e}\n')
